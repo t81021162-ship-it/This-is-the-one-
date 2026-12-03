@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hush House</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#000;font-family:"Courier New",monospace;color:#d8d2c4}
+  #vignette{position:fixed;inset:0;pointer-events:none;transition:background .6s;
+    background:radial-gradient(ellipse at center,transparent 40%,rgba(0,0,0,.9) 100%)}
+  #flash{position:fixed;inset:0;background:#fff;opacity:0;pointer-events:none;transition:opacity .15s}
+  #hud{position:fixed;top:14px;left:16px;font-size:18px;text-shadow:0 0 6px #000;pointer-events:none}
+  #msg{position:fixed;bottom:16%;width:100%;text-align:center;font-size:22px;text-shadow:0 0 8px #000;pointer-events:none;min-height:1em}
+  #crosshair{position:fixed;top:50%;left:50%;width:4px;height:4px;margin:-2px 0 0 -2px;border-radius:50%;background:rgba(255,255,255,.45);pointer-events:none}
+  #overlay{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;background:rgba(0,0,0,.9);text-align:center;cursor:pointer;padding:20px;box-sizing:border-box}
+  #overlay h1{font-size:56px;color:#9b0000;letter-spacing:6px;margin:0 0 16px;text-shadow:0 0 18px #500}
+  #overlay p{max-width:560px;line-height:1.6;color:#8c8578}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="vignette"></div>
+<div id="flash"></div>
+<div id="crosshair"></div>
+<div id="hud">KEYS 0/3</div>
+<div id="msg"></div>
+<div id="overlay">
+  <h1>HUSH HOUSE</h1>
+  <p>The front door is locked. Find the three brass keys and get out before Mother Hush finds you.<br><br>
+  She only moves while you are not looking at her.<br><br>
+  WASD move &middot; Mouse look &middot; Shift run &middot; Esc pause<br><br>
+  <b>Click to begin</b></p>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+
+// ---------- Renderer / scene ----------
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x030203);
+scene.fog = new THREE.Fog(0x030203, 3, 17);
+
+const camera = new THREE.PerspectiveCamera(72, innerWidth / innerHeight, 0.05, 60);
+camera.position.set(0, 1.6, 7);
+scene.add(camera);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+document.body.appendChild(renderer.domElement);
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ---------- Procedural textures & materials ----------
+function noiseTexture(base, repeat) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const x = c.getContext('2d');
+  x.fillStyle = base;
+  x.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 6000; i++) {
+    x.fillStyle = `rgba(0,0,0,${Math.random() * 0.1})`;
+    x.fillRect(Math.random() * 256, Math.random() * 256, 2, 2);
+  }
+  x.fillStyle = 'rgba(0,0,0,0.18)';
+  for (let i = 0; i < 256; i += 32) x.fillRect(i, 0, 4, 256); // wallpaper stripes
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(repeat, repeat);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+const wallMat = new THREE.MeshStandardMaterial({ map: noiseTexture('#3b2d25', 2), roughness: 1 });
+const floorMat = new THREE.MeshStandardMaterial({ map: noiseTexture('#231a15', 6), roughness: 1 });
+const propMat = new THREE.MeshStandardMaterial({ color: 0x2a1c12, roughness: 0.9 });
+const doorMat = new THREE.MeshStandardMaterial({ color: 0x2b0a0a, roughness: 0.7 });
+const keyMat = new THREE.MeshStandardMaterial({ color: 0xc9a227, metalness: 0.8, roughness: 0.3, emissive: 0x332200 });
+
+// ---------- Floor, ceiling, walls ----------
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(20.3, 20.3), floorMat);
+floor.rotation.x = -Math.PI / 2;
+floor.receiveShadow = true;
+scene.add(floor);
+const ceiling = new THREE.Mesh(new THREE.PlaneGeometry(20.3, 20.3), new THREE.MeshStandardMaterial({ color: 0x0a0808 }));
+ceiling.rotation.x = Math.PI / 2;
+ceiling.position.y = 3;
+scene.add(ceiling);
+
+const colliders = []; // axis-aligned boxes on the XZ plane
+function addBox(x0, x1, z0, z1, h, mat, solid = true) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(x1 - x0, h, z1 - z0), mat);
+  m.position.set((x0 + x1) / 2, h / 2, (z0 + z1) / 2);
+  m.castShadow = m.receiveShadow = true;
+  scene.add(m);
+  const c = { minX: x0, maxX: x1, minZ: z0, maxZ: z1 };
+  if (solid) colliders.push(c);
+  return c;
+}
+const H = 3;
+// outer shell (south wall has a gap for the front door)
+addBox(-10.15, -10, -10.15, 10.15, H, wallMat);
+addBox(10, 10.15, -10.15, 10.15, H, wallMat);
+addBox(-10.15, 10.15, -10.15, -10, H, wallMat);
+addBox(-10.15, -1.5, 10, 10.15, H, wallMat);
+addBox(1.5, 10.15, 10, 10.15, H, wallMat);
+// interior walls with doorways
+addBox(-4.15, -3.85, -10, -1.2, H, wallMat);
+addBox(-4.15, -3.85, 1.2, 10, H, wallMat);
+addBox(3.85, 4.15, -10, -3.5, H, wallMat);
+addBox(3.85, 4.15, -1, 3, H, wallMat);
+addBox(3.85, 4.15, 6, 10, H, wallMat);
+addBox(-10, -7, -0.15, 0.15, H, wallMat);
+addBox(4, 7, -0.15, 0.15, H, wallMat);
+// furniture
+addBox(-8, -6.5, -7, -5.5, 0.9, propMat);   // table
+addBox(6, 10, -9.5, -8.8, 2.2, propMat);    // bookshelf
+addBox(-9.5, -7.5, 5, 8, 0.6, propMat);     // bed
+addBox(1, 2.2, -8.5, -7.9, 1.5, propMat);   // cabinet
+
+// ---------- Front door (locked until all keys are found) ----------
+const doorMesh = new THREE.Mesh(new THREE.BoxGeometry(3, 2.8, 0.12), doorMat);
+doorMesh.position.set(0, 1.4, 9.95);
+doorMesh.castShadow = true;
+scene.add(doorMesh);
+const doorCollider = { minX: -1.5, maxX: 1.5, minZ: 9.9, maxZ: 10 };
+colliders.push(doorCollider);
+let doorOpening = false;
+
+// ---------- Lights ----------
+scene.add(new THREE.AmbientLight(0x2a1a1a, 0.5));
+const bulbs = [];
+for (const [x, z] of [[-7, -3], [-2, -3], [6, 3], [-6, 6], [1, 6], [7, -5]]) {
+  const l = new THREE.PointLight(0xffaa66, 1.2, 9, 1.6);
+  l.position.set(x, 2.7, z);
+  l.userData.base = 1.2;
+  scene.add(l);
+  bulbs.push(l);
+}
+const flashlight = new THREE.SpotLight(0xfff0dd, 4, 18, Math.PI / 7, 0.35, 1.2);
+flashlight.position.set(0.2, -0.15, 0);
+camera.add(flashlight);
+camera.add(flashlight.target);
+flashlight.target.position.set(0, 0, -5);
+
+// ---------- Keys ----------
+const keyDefs = [[-8.5, -3], [7, -6], [-6, 7]];
+const keyObjs = keyDefs.map(([x, z]) => {
+  const g = new THREE.Group();
+  const shaft = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.07, 0.5), keyMat);
+  const bow = new THREE.Mesh(new THREE.TorusGeometry(0.1, 0.03, 8, 16), keyMat);
+  bow.position.z = -0.3;
+  g.add(shaft, bow);
+  g.position.set(x, 0.25, z);
+  g.userData.taken = false;
+  scene.add(g);
+  return g;
+});
+
+// ---------- Mother Hush (procedural model) ----------
+function makeHush() {
+  const g = new THREE.Group();
+  const dressMat = new THREE.MeshStandardMaterial({ color: 0x0c0c10, roughness: 1 });
+  const skinMat = new THREE.MeshStandardMaterial({ color: 0xbdb5a0, roughness: 0.6 });
+  const dress = new THREE.Mesh(new THREE.ConeGeometry(0.5, 2.3, 16, 1, true), dressMat);
+  dress.position.y = 1.15;
+  const hair = new THREE.Mesh(new THREE.SphereGeometry(0.34, 16, 12), dressMat);
+  hair.position.set(0, 2.5, -0.06);
+  hair.scale.set(1, 1.4, 1);
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.26, 20, 16), skinMat);
+  head.position.y = 2.48;
+  head.scale.set(0.9, 1.3, 0.9);
+  const eyeMat = new THREE.MeshBasicMaterial({ color: 0xff2020 });
+  const eyeL = new THREE.Mesh(new THREE.SphereGeometry(0.04, 8, 8), eyeMat);
+  const eyeR = eyeL.clone();
+  eyeL.position.set(-0.09, 2.5, 0.22);
+  eyeR.position.set(0.09, 2.5, 0.22);
+  g.add(dress, hair, head, eyeL, eyeR);
+  for (const s of [-1, 1]) { // long reaching arms
+    const arm = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 1.1), skinMat);
+    arm.position.set(s * 0.36, 1.75, 0.5);
+    g.add(arm);
+  }
+  g.traverse(o => { if (o.isMesh) o.castShadow = true; });
+  return g;
+}
+const hush = makeHush();
+hush.position.set(-2, 0, -8);
+scene.add(hush);
+const hushState = { mode: 'roam', target: new THREE.Vector3(), heart: 0 };
+
+// ---------- Collision helpers ----------
+function collides(x, z, r) {
+  for (const b of colliders) {
+    if (x > b.minX - r && x < b.maxX + r && z > b.minZ - r && z < b.maxZ + r) return true;
+  }
+  return false;
+}
+function moveEntity(p, dx, dz, r) { // slide along walls axis by axis
+  if (!collides(p.x + dx, p.z, r)) p.x += dx;
+  if (!collides(p.x, p.z + dz, r)) p.z += dz;
+}
+function pickWaypoint() {
+  for (let i = 0; i < 20; i++) {
+    const x = THREE.MathUtils.randFloat(-8.5, 8.5);
+    const z = THREE.MathUtils.randFloat(-9, 9);
+    if (!collides(x, z, 0.6)) { hushState.target.set(x, 0, z); return; }
+  }
+}
+pickWaypoint();
+
+// ---------- Audio (WebAudio, no files) ----------
+let actx = null, masterGain = null;
+function startAudio() {
+  if (actx) return;
+  actx = new (window.AudioContext || window.webkitAudioContext)();
+  masterGain = actx.createGain();
+  masterGain.gain.value = 0.5;
+  masterGain.connect(actx.destination);
+  for (const f of [41, 41.6]) { // detuned low drone
+    const o = actx.createOscillator();
+    o.type = 'sawtooth';
+    o.frequency.value = f;
+    const lp = actx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 180;
+    const gn = actx.createGain();
+    gn.gain.value = 0.12;
+    o.connect(lp).connect(gn).connect(masterGain);
+    o.start();
+  }
+}
+function playTone(type, f0, f1, dur, vol) {
+  if (!actx) return;
+  const t = actx.currentTime;
+  const o = actx.createOscillator();
+  o.type = type;
+  o.frequency.setValueAtTime(f0, t);
+  o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+  const g = actx.createGain();
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g).connect(masterGain);
+  o.start(t);
+  o.stop(t + dur);
+}
+function playNoise(dur, vol) {
+  if (!actx) return;
+  const buf = actx.createBuffer(1, actx.sampleRate * dur, actx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  const s = actx.createBufferSource();
+  s.buffer = buf;
+  const g = actx.createGain();
+  g.gain.setValueAtTime(vol, actx.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, actx.currentTime + dur);
+  s.connect(g).connect(masterGain);
+  s.start();
+}
+
+// ---------- HUD ----------
+const hudEl = document.getElementById('hud');
+const msgEl = document.getElementById('msg');
+const vignetteEl = document.getElementById('vignette');
+const flashEl = document.getElementById('flash');
+const overlay = document.getElementById('overlay');
+const VIG_CALM = 'radial-gradient(ellipse at center,transparent 40%,rgba(0,0,0,.9) 100%)';
+const VIG_CHASE = 'radial-gradient(ellipse at center,transparent 25%,rgba(90,0,0,.95) 100%)';
+let msgTimer = 0;
+function showMsg(text, ms = 3000) {
+  msgEl.textContent = text;
+  clearTimeout(msgTimer);
+  msgTimer = setTimeout(() => (msgEl.textContent = ''), ms);
+}
+function flash() {
+  flashEl.style.opacity = 0.9;
+  setTimeout(() => (flashEl.style.opacity = 0), 120);
+}
+
+// ---------- Game state ----------
+let keysFound = 0;
+let running = false;
+let over = false;
+let doorOpen = false;
+const held = {};
+addEventListener('keydown', e => { held[e.code] = true; });
+addEventListener('keyup', e => { held[e.code] = false; });
+
+const controls = new PointerLockControls(camera, renderer.domElement);
+overlay.addEventListener('click', () => {
+  if (over) { location.reload(); return; }
+  startAudio();
+  controls.lock();
+});
+controls.addEventListener('lock', () => {
+  overlay.style.display = 'none';
+  running = true;
+  showMsg('The front door is locked. Find three keys.', 5000);
+});
+controls.addEventListener('unlock', () => {
+  if (over) return;
+  running = false;
+  overlay.innerHTML = '<h1>PAUSED</h1><p>Click to resume</p>';
+  overlay.style.display = 'flex';
+});
+
+function endGame(title, sub) {
+  over = true;
+  running = false;
+  controls.unlock();
+  overlay.innerHTML = `<h1>${title}</h1><p>${sub}</p><p><b>Click to play again</b></p>`;
+  overlay.style.display = 'flex';
+}
+
+// ---------- Update systems ----------
+const fwd = new THREE.Vector3();
+const right = new THREE.Vector3();
+const up = new THREE.Vector3(0, 1, 0);
+function movePlayer(dt) {
+  camera.getWorldDirection(fwd);
+  fwd.y = 0;
+  fwd.normalize();
+  right.crossVectors(fwd, up).normalize();
+  const move = new THREE.Vector3();
+  if (held.KeyW) move.add(fwd);
+  if (held.KeyS) move.sub(fwd);
+  if (held.KeyD) move.add(right);
+  if (held.KeyA) move.sub(right);
+  if (move.lengthSq() === 0) return;
+  move.normalize();
+  const sprint = held.ShiftLeft || held.ShiftRight;
+  const speed = sprint ? 4.8 : 2.6;
+  moveEntity(camera.position, move.x * speed * dt, move.z * speed * dt, 0.3);
+}
+
+function updateKeys(dt) {
+  for (const k of keyObjs) {
+    if (k.userData.taken) continue;
+    k.rotation.y += dt * 2;
+    const dx = k.position.x - camera.position.x;
+    const dz = k.position.z - camera.position.z;
+    if (dx * dx + dz * dz < 1.6) {
+      k.userData.taken = true;
+      k.visible = false;
+      keysFound++;
+      playTone('sine', 600, 900, 0.25, 0.25);
+      if (keysFound === 3) {
+        showMsg('Click. The front door is unlocked. Get out!', 4000);
+        doorOpening = true;
+        const idx = colliders.indexOf(doorCollider);
+        if (idx >= 0) colliders.splice(idx, 1);
+      } else {
+        showMsg(`Key found. ${3 - keysFound} to go.`, 2500);
+      }
+    }
+  }
+}
+
+function updateDoor(dt) {
+  if (doorOpening && doorMesh.position.y < 3.4) {
+    doorMesh.position.y += dt * 1.2;
+    if (doorMesh.position.y >= 3.4) doorOpen = true;
+  }
+}
+
+function startChase() {
+  hushState.mode = 'chase';
+  hushState.heart = 0;
+  vignetteEl.style.background = VIG_CHASE;
+  playTone('sawtooth', 1400, 90, 0.9, 0.5);
+  playNoise(0.6, 0.5);
+  flash();
+  showMsg('SHE SEES YOU', 2500);
+}
+function stopChase() {
+  hushState.mode = 'roam';
+  vignetteEl.style.background = VIG_CALM;
+  pickWaypoint();
+}
+
+function updateHush(dt, t) {
+  const cam = camera.position;
+  const toHush = new THREE.Vector3().subVectors(hush.position, cam);
+  const dist = toHush.length();
+  // Mother Hush freezes while she is in the player's view.
+  camera.getWorldDirection(fwd);
+  const looked = dist < 30 && fwd.dot(toHush.normalize()) > 0.7;
+
+  if (hushState.mode === 'roam' && dist < 6 && !looked) startChase();
+  if (hushState.mode === 'chase' && dist > 24) stopChase();
+
+  // Eye glow pulses; she sways slightly.
+  hush.children[3].scale.setScalar(1 + Math.sin(t * 6) * 0.2);
+  hush.children[4].scale.setScalar(1 + Math.sin(t * 6) * 0.2);
+  hush.position.y = Math.sin(t * 3) * 0.02;
+
+  if (!looked) {
+    const chasing = hushState.mode === 'chase';
+    const tx = chasing ? cam.x : hushState.target.x;
+    const tz = chasing ? cam.z : hushState.target.z;
+    const dx = tx - hush.position.x;
+    const dz = tz - hush.position.z;
+    const len = Math.hypot(dx, dz);
+    if (!chasing && len < 0.5) pickWaypoint();
+    if (len > 0.01) {
+      const speed = chasing ? 2.3 : 0.9;
+      const mx = (dx / len) * speed * dt;
+      const mz = (dz / len) * speed * dt;
+      moveEntity(hush.position, mx, mz, 0.45);
+      hush.rotation.y = Math.atan2(dx, dz);
+    }
+  }
+
+  if (hushState.mode === 'chase') {
+    hushState.heart -= dt;
+    if (hushState.heart <= 0) {
+      playTone('sine', 70, 35, 0.3, 0.6); // heartbeat thump
+      hushState.heart = 0.7;
+    }
+    if (dist < 1.1) endGame('SHE FOUND YOU', 'Mother Hush was patient. She always is.');
+  }
+}
+
+function updateLights(dt) {
+  for (const l of bulbs) {
+    // occasional flicker
+    l.intensity = Math.random() < dt * 0.25 ? 0 : l.userData.base * (0.9 + 0.1 * Math.random());
+  }
+}
+
+function update(dt, t) {
+  movePlayer(dt);
+  updateKeys(dt);
+  updateDoor(dt);
+  updateHush(dt, t);
+  updateLights(dt);
+  hudEl.textContent = `KEYS ${keysFound}/3`;
+  if (doorOpen && camera.position.z > 9.8) {
+    endGame('ESCAPED', 'You made it out. Mother Hush is still inside.');
+  }
+}
+
+// ---------- Loop ----------
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+  if (running && !over) update(dt, now / 1000);
+  renderer.render(scene, camera);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
