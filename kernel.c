@@ -1,88 +1,61 @@
-/* kernel.c - SimpleOS: a tiny text-mode kernel. No graphics, just text.
+/* kernel.c - SimpleOS: a tiny text-mode kernel.
  *
  * Flow:  splash (button) -> paywall -> terminal
- *   - Splash: press ENTER to "press the button". Each press pops up twice
- *             as many warning boxes as the last (2, 4, 8, ... max 512).
- *   - Press A on the splash screen to open the paywall.
- *   - Paywall: $29.99. Press ENTER on GET IT -> "NOT REALLY", then the terminal.
+ *   splash:   click the button or press ENTER. Each press pops up twice as
+ *             many warning boxes as the last (2, 4, 8, ... max 512).
+ *             Press A to open the paywall.
+ *   paywall:  $29.99. Click GET IT or press ENTER -> "NOT REALLY" -> terminal.
+ *   terminal: type commands (try "help" or "tinypy").
  */
-#include <stdint.h>
-
-#define COLS 80
-#define ROWS 25
-#define VGA_MEM ((volatile uint16_t *)0xB8000)
-
-/* VGA colours (low nibble = foreground, high nibble = background) */
-#define BLACK_ON_BLACK 0x00
-#define RED            0x0C
-#define GREEN          0x0A
-#define YELLOW         0x0E
-#define WHITE          0x0F
-#define GREY           0x08
-#define BUTTON         0x70   /* black on light grey */
-
-/* Scancode set 1 make codes */
-#define SC_ENTER 0x1C
-#define SC_A     0x1E
+#include "os.h"
 
 static uint8_t attr = GREEN;   /* current terminal colour */
 static int cx = 0, cy = 0;     /* terminal cursor */
 
-void kmain(void);
-
-/* ---------- port I/O ---------- */
-static inline void outb(uint16_t port, uint8_t val) {
-    __asm__ volatile ("outb %0, %1" : : "a"(val), "Nd"(port));
-}
-static inline uint8_t inb(uint16_t port) {
-    uint8_t ret;
-    __asm__ volatile ("inb %1, %0" : "=a"(ret) : "Nd"(port));
-    return ret;
-}
-
-/* ---------- timing (approximate busy-wait) ---------- */
-static void delay(uint32_t n) {
+/* ---------- timing ---------- */
+void delay(uint32_t n) {
     for (volatile uint32_t i = 0; i < n; i++) { }
 }
 
 /* ---------- VGA text mode ---------- */
-static void put_cell(int x, int y, char c, uint8_t a) {
+void put_cell(int x, int y, char c, uint8_t a) {
     VGA_MEM[y * COLS + x] = (uint16_t)(uint8_t)c | ((uint16_t)a << 8);
 }
 
-static void clear_screen(uint8_t a) {
+void clear_screen(uint8_t a) {
     for (int i = 0; i < COLS * ROWS; i++)
         VGA_MEM[i] = (uint16_t)(' ' | ((uint16_t)a << 8));
     cx = cy = 0;
+    pointer_forget();
 }
 
-static int str_len(const char *s) {
+int str_len(const char *s) {
     int n = 0;
     while (s[n]) n++;
     return n;
 }
 
-static void put_str(int x, int y, const char *s, uint8_t a) {
+void put_str(int x, int y, const char *s, uint8_t a) {
     for (; *s && x < COLS && y < ROWS; s++, x++)
         put_cell(x, y, *s, a);
 }
 
-static void put_center(int y, const char *s, uint8_t a) {
+void put_center(int y, const char *s, uint8_t a) {
     put_str((COLS - str_len(s)) / 2, y, s, a);
 }
 
-static void draw_box(int x, int y, int w, int h, uint8_t a) {
+void draw_box(int x, int y, int w, int h, uint8_t a) {
     for (int j = 0; j < h; j++) {
         for (int i = 0; i < w; i++) {
             char c = ' ';
             int top = (j == 0), bot = (j == h - 1);
             int left = (i == 0), right = (i == w - 1);
-            if (top && left)       c = (char)0xC9;   /* double-line corners */
-            else if (top && right) c = (char)0xBB;
-            else if (bot && left)  c = (char)0xC8;
-            else if (bot && right) c = (char)0xBC;
-            else if (top || bot)   c = (char)0xCD;   /* horizontal */
-            else if (left || right)c = (char)0xBA;   /* vertical */
+            if (top && left)        c = (char)0xC9;   /* double-line corners */
+            else if (top && right)  c = (char)0xBB;
+            else if (bot && left)   c = (char)0xC8;
+            else if (bot && right)  c = (char)0xBC;
+            else if (top || bot)    c = (char)0xCD;   /* horizontal */
+            else if (left || right) c = (char)0xBA;   /* vertical */
             put_cell(x + i, y + j, c, a);
         }
     }
@@ -100,25 +73,64 @@ static void cursor_show(int on) {
     outb(0x3D5, on ? 0x0E : 0x20);   /* bit 5 set = cursor disabled */
 }
 
-/* ---------- keyboard (polled, scancode set 1) ---------- */
-static const char sc_map[58] = {
+/* ---------- keyboard (scancode set 1, polled) ---------- */
+#define KQ_SIZE 32
+#define SC_COUNT 58
+
+static const char sc_map[SC_COUNT] = {
     0,0,'1','2','3','4','5','6','7','8','9','0','-','=','\b','\t',
     'q','w','e','r','t','y','u','i','o','p','[',']','\n',0,
     'a','s','d','f','g','h','j','k','l',';','\'','`',0,'\\',
     'z','x','c','v','b','n','m',',','.','/',0,'*',0,' '
 };
 
-/* Returns the scancode of the next key press (ignores key releases). */
-static uint8_t read_key(void) {
-    for (;;) {
-        while (!(inb(0x64) & 1)) { }
-        uint8_t sc = inb(0x60);
-        if (!(sc & 0x80)) return sc;
-    }
+static const char sc_shift[SC_COUNT] = {
+    0,0,'!','@','#','$','%','^','&','*','(',')','_','+','\b','\t',
+    'Q','W','E','R','T','Y','U','I','O','P','{','}','\n',0,
+    'A','S','D','F','G','H','J','K','L',':','"','~',0,'|',
+    'Z','X','C','V','B','N','M','<','>','?',0,'*',0,' '
+};
+
+static Key kq[KQ_SIZE];
+static int kq_head = 0, kq_tail = 0;
+static int shift_down = 0;
+
+int key_ready(void) {
+    return kq_head != kq_tail;
 }
 
-static char key_to_char(uint8_t sc) {
-    return sc < 58 ? sc_map[sc] : 0;
+Key pop_key(void) {
+    Key k = kq[kq_head];
+    kq_head = (kq_head + 1) % KQ_SIZE;
+    return k;
+}
+
+void poll_input(void) {
+    uint8_t st = inb(0x64);
+    if (!(st & 0x01)) return;                    /* nothing waiting */
+    uint8_t data = inb(0x60);
+    if (st & 0x20) { mouse_byte(data); return; } /* byte came from the mouse */
+
+    uint8_t code = data & 0x7F;
+    int released = data & 0x80;
+    if (code == 0x2A || code == 0x36) {          /* left / right Shift */
+        shift_down = !released;
+        return;
+    }
+    if (released || code >= SC_COUNT) return;   /* ignore releases and unused keys */
+
+    int next = (kq_tail + 1) % KQ_SIZE;
+    if (next == kq_head) return;                 /* queue full: drop the key */
+    kq[kq_tail].sc = code;
+    kq[kq_tail].ch = shift_down ? sc_shift[code] : sc_map[code];
+    kq_tail = next;
+}
+
+Key read_key(void) {
+    for (;;) {
+        poll_input();
+        if (key_ready()) return pop_key();
+    }
 }
 
 /* ---------- terminal output ---------- */
@@ -130,7 +142,7 @@ static void scroll_up(void) {
         put_cell(x, ROWS - 1, ' ', attr);
 }
 
-static void newline(void) {
+void newline(void) {
     cx = 0;
     if (++cy >= ROWS) {
         scroll_up();
@@ -144,20 +156,21 @@ static void term_putc(char c) {
     if (++cx >= COLS) newline();
 }
 
-static void print(const char *s) {
+void print(const char *s) {
     while (*s) term_putc(*s++);
 }
 
-static void println(const char *s) {
+void println(const char *s) {
     print(s);
     newline();
 }
 
 /* Reads one line of input with echo and backspace. */
-static void read_line(char *buf, int max) {
+void read_line(char *buf, int max) {
     int n = 0;
+    set_hw_cursor(cx, cy);
     for (;;) {
-        char c = key_to_char(read_key());
+        char c = read_key().ch;
         if (c == 0) continue;
         if (c == '\n') {
             newline();
@@ -222,7 +235,7 @@ static void run_command(const char *s) {
     if (*s == '\0') return;
 
     if (is_cmd(s, "help"))
-        println("Commands: help, about, echo <text>, whoami, time, clear, reboot, halt");
+        println("Commands: help, about, echo <text>, whoami, time, tinypy, clear, reboot, halt");
     else if (is_cmd(s, "about"))
         println("SimpleOS v0.1 - a tiny text-mode OS. No graphics, just text.");
     else if (is_cmd(s, "echo")) {
@@ -234,12 +247,18 @@ static void run_command(const char *s) {
         println("guest");
     else if (is_cmd(s, "time"))
         show_time();
+    else if (is_cmd(s, "tinypy")) {
+        const char *code = s + 6;
+        while (*code == ' ') code++;
+        if (*code) tinypy_run_line(code);   /* one line: tinypy print(2 * 21) */
+        else tinypy_repl();                 /* interactive: tinypy */
+    }
     else if (is_cmd(s, "clear"))
         clear_screen(attr);
     else if (is_cmd(s, "reboot")) {
         println("Rebooting...");
         delay(50000000);
-        outb(0x64, 0xFE);                  /* keyboard controller reset line */
+        outb(0x64, 0xFE);                   /* keyboard controller reset line */
     }
     else if (is_cmd(s, "halt")) {
         println("System halted.");
@@ -253,7 +272,14 @@ static void run_command(const char *s) {
 
 /* ---------- screens ---------- */
 
-static void draw_box_popup_text(int x, int y, int w, uint8_t a) {
+#define SPLASH_BTN_X 28      /* "[ GET OFF THIS SCREEN ]" centred on row 13 */
+#define SPLASH_BTN_Y 13
+#define SPLASH_BTN_W 23
+#define PAY_BTN_X    35      /* "[ GET IT ]" centred on row 15 */
+#define PAY_BTN_Y    15
+#define PAY_BTN_W    10
+
+static void draw_popup_text(int x, int y, int w, uint8_t a) {
     put_str(x + (w - 7) / 2, y + 1, "WARNING", a);
     put_str(x + (w - 19) / 2, y + 3, "GET OFF THIS SCREEN", a);
 }
@@ -271,7 +297,7 @@ static void spawn_popup(void) {
     uint8_t bg = (uint8_t)(1 + rng() % 6);          /* blue .. brown */
     uint8_t a = (uint8_t)((bg << 4) | WHITE);
     draw_box(x, y, w, h, a);
-    draw_box_popup_text(x, y, w, a);
+    draw_popup_text(x, y, w, a);
 }
 
 static void draw_splash(void) {
@@ -279,23 +305,33 @@ static void draw_splash(void) {
     cursor_show(0);
     put_center(8,  "SIMPLE OS", WHITE);
     put_center(10, "Version 0.1", GREEN);
-    put_center(13, "[ GET OFF THIS SCREEN ]", BUTTON);
-    put_center(24, "Press ENTER to press the button", GREY);
+    put_center(SPLASH_BTN_Y, "[ GET OFF THIS SCREEN ]", BUTTON);
+    put_center(24, "Click the button or press ENTER", GREY);
 }
 
-/* Splash: ENTER presses the button (popups double each time, capped at 512).
- * A opens the paywall. */
 static void splash(void) {
     int clicks = 0;
     draw_splash();
+    mouse_click = 0;
+    pointer_on(1);
     for (;;) {
-        uint8_t sc = read_key();
-        if (sc == SC_ENTER) {
-            if (clicks < 9) clicks++;      /* 2, 4, 8, ... 512 */
+        poll_input();
+        int press = 0;
+        if (key_ready()) {
+            Key k = pop_key();
+            if (k.sc == SC_A) return;            /* A: secret door to the paywall */
+            if (k.sc == SC_ENTER) press = 1;
+        }
+        if (mouse_click) {
+            mouse_click = 0;
+            if (in_rect(mx, my, SPLASH_BTN_X, SPLASH_BTN_Y, SPLASH_BTN_W, 1))
+                press = 1;
+        }
+        if (press) {
+            if (clicks < 9) clicks++;            /* 2, 4, 8, ... 512 */
             int n = 1 << clicks;
             for (int i = 0; i < n; i++) spawn_popup();
-        } else if (sc == SC_A) {
-            return;
+            pointer_refresh();
         }
     }
 }
@@ -306,10 +342,20 @@ static void paywall(void) {
     put_center(6,  "UNLOCK THE REAL OS", WHITE);
     put_center(9,  "Full access to the real terminal.", GREEN);
     put_center(12, "$29.99 to get", YELLOW);
-    put_center(15, "[ GET IT ]", BUTTON);
-    put_center(24, "Press ENTER to press the button", GREY);
+    put_center(PAY_BTN_Y, "[ GET IT ]", BUTTON);
+    put_center(24, "Click the button or press ENTER", GREY);
 
-    while (read_key() != SC_ENTER) { }
+    mouse_click = 0;
+    pointer_on(1);
+    for (;;) {
+        poll_input();
+        if (key_ready() && pop_key().sc == SC_ENTER) break;
+        if (mouse_click) {
+            mouse_click = 0;
+            if (in_rect(mx, my, PAY_BTN_X, PAY_BTN_Y, PAY_BTN_W, 1)) break;
+        }
+    }
+    pointer_on(0);
 
     clear_screen(RED);
     put_center(11, "NOT REALLY.", RED);
@@ -318,6 +364,8 @@ static void paywall(void) {
 }
 
 static void terminal(void) {
+    pointer_on(0);
+    mouse_click = 0;
     attr = GREEN;
     clear_screen(attr);
     cursor_show(1);
@@ -326,13 +374,13 @@ static void terminal(void) {
     char line[128];
     for (;;) {
         print("guest@simpleos:~$ ");
-        set_hw_cursor(cx, cy);
         read_line(line, sizeof line);
         run_command(line);
     }
 }
 
 void kmain(void) {
+    (void)mouse_init();      /* optional: the keyboard works without a mouse */
     splash();
     paywall();
     terminal();

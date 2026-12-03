@@ -4,7 +4,7 @@ AS      := nasm
 CC      := gcc
 LD      := ld
 
-CFLAGS  := -m32 -std=gnu99 -ffreestanding -O2 -Wall -Wextra \
+CFLAGS  := -m32 -std=gnu99 -ffreestanding -O2 -Wall -Wextra -fwrapv \
            -fno-stack-protector -fno-pic -fno-pie -nostdlib
 ASFLAGS := -f elf32
 LDFLAGS := -m elf_i386 -T linker.ld -nostdlib
@@ -14,7 +14,7 @@ KERNEL  := $(BUILD)/kernel.elf
 ISO     := simpleos.iso
 ISODIR  := $(BUILD)/iso
 
-OBJS    := $(BUILD)/boot.o $(BUILD)/kernel.o
+OBJS    := $(BUILD)/boot.o $(BUILD)/kernel.o $(BUILD)/mouse.o $(BUILD)/tinypy.o
 
 .PHONY: all run clean
 
@@ -26,8 +26,8 @@ $(BUILD):
 $(BUILD)/boot.o: boot.asm | $(BUILD)
 	$(AS) $(ASFLAGS) boot.asm -o $@
 
-$(BUILD)/kernel.o: kernel.c | $(BUILD)
-	$(CC) $(CFLAGS) -c kernel.c -o $@
+$(BUILD)/%.o: %.c os.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
 
 $(KERNEL): $(OBJS) linker.ld
 	$(LD) $(LDFLAGS) -o $@ $(OBJS)
