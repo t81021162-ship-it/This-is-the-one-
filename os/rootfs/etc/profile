@@ -1,0 +1,5 @@
+# Ember OS login shell setup.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PS1='\u@\h:\w# '
+export EDITOR=vi
+cd /root

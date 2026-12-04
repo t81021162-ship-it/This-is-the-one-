@@ -1,0 +1,15 @@
+#!/bin/sh
+# Ember OS boot entry point.
+#
+# The kernel runs this script as PID 1 from the initramfs. It mounts the
+# basic virtual filesystems and then replaces itself with busybox init,
+# which stays PID 1 for the rest of the session. busybox init then runs
+# /etc/inittab and handles poweroff and reboot requests.
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || mdev -s
+
+exec /sbin/init

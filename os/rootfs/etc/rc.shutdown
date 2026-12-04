@@ -1,0 +1,4 @@
+#!/bin/sh
+# Ember OS shutdown hook, run by busybox init before poweroff or reboot.
+
+sync

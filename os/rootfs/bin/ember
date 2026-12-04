@@ -1,0 +1,37 @@
+#!/bin/sh
+# ember - management command for Ember OS.
+
+EMBER_VERSION=$(cat /etc/ember-release 2>/dev/null || echo unknown)
+
+usage() {
+    cat <<EOF
+usage: ember <command>
+
+commands:
+  version    show the Ember version
+  info       show system information
+  help       show this help
+EOF
+}
+
+info() {
+    . /etc/os-release
+    mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+    echo "OS:      $PRETTY_NAME"
+    echo "Host:    $(hostname)"
+    echo "Kernel:  $(uname -r)"
+    echo "Arch:    $(uname -m)"
+    echo "Uptime:  $(cut -d. -f1 /proc/uptime) s"
+    echo "Memory:  $((mem_kb / 1024)) MiB"
+}
+
+case "${1:-help}" in
+    version)        echo "Ember $EMBER_VERSION" ;;
+    info)           info ;;
+    help|-h|--help) usage ;;
+    *)
+        echo "ember: unknown command '$1'" >&2
+        usage >&2
+        exit 1
+        ;;
+esac

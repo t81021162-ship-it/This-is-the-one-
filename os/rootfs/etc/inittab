@@ -1,0 +1,9 @@
+# Ember OS init table, read by busybox init (PID 1).
+#
+# Format: id:runlevels:action:process
+# The console shell is respawned automatically if it exits.
+
+::sysinit:/etc/rc.sysinit
+::respawn:/bin/cttyhack /bin/sh -l
+::ctrlaltdel:/bin/reboot
+::shutdown:/etc/rc.shutdown

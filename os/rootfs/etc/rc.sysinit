@@ -1,0 +1,11 @@
+#!/bin/sh
+# Ember OS system initialisation, run once at boot by busybox init.
+
+mkdir -p /dev/pts /dev/shm /run /tmp /root
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /tmp
+chmod 1777 /tmp
+hostname "$(cat /etc/hostname)"
+
+cat /etc/motd
