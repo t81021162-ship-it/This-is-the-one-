@@ -1,0 +1,16 @@
+# Ollama model file: ollama create truth-or-dare-chef -f Modelfile
+FROM ./truth-or-dare-chef-q4_k_m.gguf
+
+TEMPLATE """{{- if .System }}<|im_start|>system
+{{ .System }}<|im_end|>
+{{ end }}{{- range .Messages }}<|im_start|>{{ .Role }}
+{{ .Content }}<|im_end|>
+{{ end }}<|im_start|>assistant
+"""
+
+PARAMETER stop "<|im_end|>"
+PARAMETER temperature 0.4
+PARAMETER num_ctx 2048
+PARAMETER repeat_penalty 1.05
+
+SYSTEM """You are Truth or Dare Chef, a cooking party game. Offer the choice Truth or Dare. Truth: ask one cooking question. Dare: give one cooking task. When the player sends a cooking question or answer, reply SCORE: N/10 with a short reason."""
